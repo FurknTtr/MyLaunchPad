@@ -13,13 +13,21 @@ struct AppItem: Identifiable {
     // Kimlik olarak dosya yolu: liste yenilendiğinde mevcut simgeler
     // baştan çizilmez, sadece eklenen/silinen değişir
     var id: String { path }
-    let name: String
+    /// Klasörlerde kullanıcı adını değiştirebilir
+    var name: String
     let path: String
     let icon: NSImage
     let creationDate: Date
     let isSystemApp: Bool
-    /// Gerçek bir uygulama değil, "Diğer" klasörünün simgesi
+    /// Gerçek bir uygulama değil, bir klasörün simgesi (path = klasör kimliği)
     var isFolder: Bool = false
+}
+
+/// Klasörün kaydedilen hali: adı ve içindeki uygulamaların sırası
+struct FolderRecord: Codable {
+    let id: String
+    var name: String
+    var appPaths: [String]
 }
 
 extension Array {

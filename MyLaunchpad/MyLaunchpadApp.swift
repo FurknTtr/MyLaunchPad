@@ -24,7 +24,6 @@ final class LaunchpadWindow: NSWindow {
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate {
-    private var iconCache: [String: NSImage] = [:]
     private var window: LaunchpadWindow?
 
     private var launchedAtLogin = false
@@ -39,11 +38,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Mac açılışında sessizce arka planda başla; elle açınca Launchpad görünsün
         if !launchedAtLogin {
             LaunchpadPresenter.shared.show()
-        }
-
-        // Arka planda ikonları önceden yükle
-        DispatchQueue.global(qos: .background).async {
-            self.preloadIcons()
         }
 
         // 4/5 parmak pinch: parmakla birlikte açılır/kapanır
@@ -113,25 +107,5 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return false // Pencere kapansa bile arka planda yaşa
-    }
-
-    private func preloadIcons() {
-        let dirs = ["/Applications", "/System/Applications"]
-        let fm = FileManager.default
-        for dir in dirs {
-            guard let urls = try? fm.contentsOfDirectory(
-                at: URL(fileURLWithPath: dir),
-                includingPropertiesForKeys: nil
-            ) else { continue }
-            for url in urls where url.pathExtension == "app" {
-                let icon = NSWorkspace.shared.icon(forFile: url.path)
-                icon.size = NSSize(width: 80, height: 80)
-                iconCache[url.path] = icon
-            }
-        }
-    }
-
-    func cachedIcon(for path: String) -> NSImage? {
-        return iconCache[path]
     }
 }

@@ -40,8 +40,9 @@ nonisolated final class GestureMonitor: @unchecked Sendable {
     private var devices: [MTDeviceRef] = []
 
     // Dokunuş verisinin yapısı (tersine mühendislikle bilinen düzen):
-    // her dokunuş 96 bayt, normalize x/y koordinatları 32. ve 36. baytta.
+    // her dokunuş 96 bayt, parmak kimliği 16. baytta, normalize x/y koordinatları 32. ve 36. baytta.
     private static let touchStride = 96
+    private static let idOffset = 16
     private static let xOffset = 32
     private static let yOffset = 36
 
@@ -52,6 +53,15 @@ nonisolated final class GestureMonitor: @unchecked Sendable {
     private static let deadZone: Float = 0.06
     /// Parmakların merkezi bu kadar kayıp açıklık az değiştiyse bu bir kaydırmadır (masaüstü geçişi vb.)
     private static let swipeShift: Float = 0.1
+    /// Gerçek pinch'te başparmak da hareket eder: diğer parmakların ortalama hareketinin en az bu
+    /// kadarı. Başparmak yerinde durup üç parmak inip kalkıyorsa bu sistemin üç parmak
+    /// kaydırmasıdır (Exposé / Mission Control); Launchpad açılmaz. 0 = kontrol kapalı.
+    static let defaultThumbMinShare: Double = 0.3
+    static let thumbMinShareKey = "settings.thumbMinShare"
+    /// Ayarlardan okunur (UserDefaults her thread'den güvenle okunabilir)
+    private static var thumbMinShare: Float {
+        Float(UserDefaults.standard.object(forKey: thumbMinShareKey) as? Double ?? defaultThumbMinShare)
+    }
 
     // Hareket durumu (yalnızca MultitouchSupport'un callback thread'inden kullanılır)
     private var tracking = false
@@ -60,6 +70,9 @@ nonisolated final class GestureMonitor: @unchecked Sendable {
     private var startSpread: Float = 0
     private var startCount = 0
     private var startCenter = (x: Float(0), y: Float(0))
+    /// Hareket başındaki parmak konumları (kimliğe göre) ve başparmak sayılan dokunuş
+    private var startPositions: [Int32: (x: Float, y: Float)] = [:]
+    private var thumbID: Int32?
     private var lastRatio: Float = 1
     private var lastTime: Double = 0
     private var ratioVelocity: Float = 0
@@ -142,11 +155,13 @@ nonisolated final class GestureMonitor: @unchecked Sendable {
         }
 
         // Parmakların merkezi ve ortalama uzaklığı (= açıklık)
+        var ids = [Int32](repeating: 0, count: count)
         var xs = [Float](repeating: 0, count: count)
         var ys = [Float](repeating: 0, count: count)
         var cx: Float = 0, cy: Float = 0
         for i in 0..<count {
             let base = touches + i * GestureMonitor.touchStride
+            ids[i] = base.loadUnaligned(fromByteOffset: GestureMonitor.idOffset, as: Int32.self)
             xs[i] = base.loadUnaligned(fromByteOffset: GestureMonitor.xOffset, as: Float.self)
             ys[i] = base.loadUnaligned(fromByteOffset: GestureMonitor.yOffset, as: Float.self)
             cx += xs[i]
@@ -169,15 +184,17 @@ nonisolated final class GestureMonitor: @unchecked Sendable {
             startCount = count
             startSpread = spread
             startCenter = (cx, cy)
+            recordStartPositions(ids: ids, xs: xs, ys: ys)
             lastRatio = 1
             lastTime = timestamp
             return
         }
 
-        // Parmak sayısı değişti (5. parmak değdi vb.): kaldığı oran korunarak devam et
+        // Parmak sayısı değişti (5. parmak ya da geç değen başparmak vb.): kaldığı oran korunarak devam et
         if count != startCount {
             startCount = count
             if lastRatio > 0 { startSpread = spread / lastRatio }
+            recordStartPositions(ids: ids, xs: xs, ys: ys)
             lastTime = timestamp
             return
         }
@@ -204,10 +221,56 @@ nonisolated final class GestureMonitor: @unchecked Sendable {
                 return
             }
             guard abs(ratio - 1) > GestureMonitor.deadZone, spreadChange > centerShift * 0.5 else { return }
+            // Başparmak yeterince hareket etmediyse bekle; sonradan katılırsa yine başlar
+            let minShare = GestureMonitor.thumbMinShare
+            if minShare > 0, let share = thumbShare(ids: ids, xs: xs, ys: ys), share < minShare { return }
             active = true
         }
 
         publishChange(ratio: ratio)
+    }
+
+    // MARK: - Başparmak takibi
+
+    /// Başlangıç konumlarını kaydeder; diğerlerinden en uzaktaki dokunuş başparmak sayılır
+    private func recordStartPositions(ids: [Int32], xs: [Float], ys: [Float]) {
+        startPositions.removeAll(keepingCapacity: true)
+        var farthest: Float = -1
+        thumbID = nil
+        for i in ids.indices {
+            startPositions[ids[i]] = (xs[i], ys[i])
+            var total: Float = 0
+            for j in ids.indices where j != i {
+                let dx = xs[i] - xs[j], dy = ys[i] - ys[j]
+                total += (dx * dx + dy * dy).squareRoot()
+            }
+            if total > farthest {
+                farthest = total
+                thumbID = ids[i]
+            }
+        }
+    }
+
+    /// Başparmağın hareketinin diğer parmakların ortalama hareketine oranı
+    /// (parmaklar eşleştirilemezse nil: o zaman eski davranış geçerli)
+    private func thumbShare(ids: [Int32], xs: [Float], ys: [Float]) -> Float? {
+        guard let thumbID else { return nil }
+        var thumbMove: Float?
+        var othersMove: Float = 0
+        var othersCount = 0
+        for i in ids.indices {
+            guard let start = startPositions[ids[i]] else { continue }
+            let dx = xs[i] - start.x, dy = ys[i] - start.y
+            let move = (dx * dx + dy * dy).squareRoot()
+            if ids[i] == thumbID {
+                thumbMove = move
+            } else {
+                othersMove += move
+                othersCount += 1
+            }
+        }
+        guard let thumbMove, othersCount > 0, othersMove > 0 else { return nil }
+        return thumbMove / (othersMove / Float(othersCount))
     }
 
     // MARK: - Ana thread'e bildirim

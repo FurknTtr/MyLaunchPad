@@ -20,12 +20,14 @@ struct AppIconView: View {
             VStack(spacing: 12) {
                 iconContent
                     .frame(width: iconSize, height: iconSize)
-                    // Klavyeyle seçiliyse simgenin arkasında hafif bir vurgu (yerleşimi değiştirmez)
+                    // Klavyeyle seçiliyse simgenin arkasında hafif bir vurgu (yerleşimi değiştirmez);
+                    // üzerine bırakılınca klasör olacaksa daha belirgin bir klasör zemini
                     .background {
                         RoundedRectangle(cornerRadius: 18)
-                            .fill(Color.white.opacity(vm.selectedPath == app.path ? 0.25 : 0))
-                            .padding(-8)
+                            .fill(Color.white.opacity(isMergeTarget ? 0.35 : (vm.selectedPath == app.path ? 0.25 : 0)))
+                            .padding(isMergeTarget ? -12 : -8)
                     }
+                    .scaleEffect(isMergeTarget ? 1.08 : 1)
                     .rotationEffect(.degrees(vm.isEditing && match ? 2.5 : 0))
                     .animation(vm.isEditing && match ? .linear(duration: 0.12).repeatForever(autoreverses: true) : .default, value: vm.isEditing)
                 
@@ -56,7 +58,8 @@ struct AppIconView: View {
                 }
             }
             .onTapGesture {
-                if !vm.isEditing && match {
+                // Klasörler titreme modunda da açılır (adını değiştirmek için)
+                if (!vm.isEditing || app.isFolder) && match {
                     vm.open(app) // klasörse paneli açar
                 }
             }
@@ -85,9 +88,11 @@ struct AppIconView: View {
         }
     }
 
+    private var isMergeTarget: Bool { vm.mergeTargetPath == app.path }
+
     @ViewBuilder private var iconContent: some View {
         if app.isFolder {
-            FolderIconView(apps: Array(vm.utilityApps.prefix(9)), size: iconSize)
+            FolderIconView(apps: Array((vm.folderApps[app.path] ?? []).prefix(9)), size: iconSize)
         } else {
             Image(nsImage: app.icon)
                 .resizable()

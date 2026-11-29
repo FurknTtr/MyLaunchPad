@@ -24,9 +24,10 @@ class LaunchpadViewModel: ObservableObject {
         }
     }
     @Published var isEditing = false
-    /// "Diğer" klasörünün içindekiler (Yardımcı Programlar) ve paneli açık mı
-    @Published var utilityApps: [AppItem] = []
-    @Published var isFolderOpen = false
+    /// Klasörlerin içindekiler (anahtar: klasör kimliği) ve şu an açık olan klasör
+    @Published var folderApps: [String: [AppItem]] = [:]
+    @Published var openFolderID: String?
+    var isFolderOpen: Bool { openFolderID != nil }
     @Published var isSettingsOpen = false
     /// Klasör ya da ayarlar paneli açıkken ızgarada gezinme/sürükleme/kaydırma durur
     var isPanelOpen: Bool { isFolderOpen || isSettingsOpen }
@@ -170,6 +171,7 @@ class LaunchpadViewModel: ObservableObject {
     func cleanup() {
         if let monitor = scrollMonitor { NSEvent.removeMonitor(monitor); scrollMonitor = nil }
         if let monitor = optionMonitor { NSEvent.removeMonitor(monitor); optionMonitor = nil }
+        if let monitor = dragMouseMonitor { NSEvent.removeMonitor(monitor); dragMouseMonitor = nil }
         folderWatchers.forEach { $0.cancel() }
         folderWatchers.removeAll()
     }
@@ -232,29 +234,61 @@ class LaunchpadViewModel: ObservableObject {
                 }
             }
         }
-        // Yardımcı Programlar ayrı tutulur, ızgarada tek bir "Diğer" klasörü olarak görünür
-        let utilities = loaded.filter { $0.path.hasPrefix(Self.utilitiesDirectory) }
-        let mainApps = loaded.filter { !$0.path.hasPrefix(Self.utilitiesDirectory) }
-        self.utilityApps = utilities.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let byPath = Dictionary(loaded.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        let saved = UserDefaults.standard.stringArray(forKey: Self.orderKey) ?? []
+        let savedSet = Set(saved)
 
-        var defaultOrder = mainApps.sorted { $0.isSystemApp != $1.isSystemApp ? $0.isSystemApp : ($0.isSystemApp ? $0.name < $1.name : $0.creationDate < $1.creationDate) }
-        if !utilities.isEmpty {
-            let folder = AppItem(name: Self.utilitiesFolderName, path: Self.utilitiesFolderPath,
-                                 icon: NSImage(), creationDate: .distantPast, isSystemApp: true, isFolder: true)
-            // Varsayılan yeri: sistem uygulamalarının hemen arkası
-            let index = defaultOrder.firstIndex(where: { !$0.isSystemApp }) ?? defaultOrder.count
-            defaultOrder.insert(folder, at: index)
+        // Klasörler: kaydedilenler; hiç kayıt yoksa Yardımcı Programlar "Diğer" klasöründe toplanır
+        let utilities = loaded.filter { $0.path.hasPrefix(Self.utilitiesDirectory) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        var records = savedFolders() ?? (utilities.isEmpty ? [] : [
+            FolderRecord(id: Self.utilitiesFolderPath, name: Self.utilitiesFolderName, appPaths: utilities.map(\.path))
+        ])
+        var placed = Set<String>()
+        var contents: [String: [AppItem]] = [:]
+        for record in records {
+            contents[record.id] = record.appPaths.compactMap { path in
+                guard let app = byPath[path], !placed.contains(path) else { return nil }
+                placed.insert(path)
+                return app
+            }
         }
+        // Yeni gelen yardımcı programlar (hiçbir yere yerleştirilmemiş) "Diğer" klasörüne girer
+        if contents[Self.utilitiesFolderPath] != nil {
+            let newUtilities = utilities.filter { !placed.contains($0.path) && !savedSet.contains($0.path) }
+            contents[Self.utilitiesFolderPath]?.append(contentsOf: newUtilities)
+            newUtilities.forEach { placed.insert($0.path) }
+        }
+        records.removeAll { contents[$0.id]?.isEmpty ?? true }
+        self.folderApps = contents.filter { !$0.value.isEmpty }
+
+        let mainApps = loaded.filter { !placed.contains($0.path) }
+        var defaultOrder = mainApps.sorted { $0.isSystemApp != $1.isSystemApp ? $0.isSystemApp : ($0.isSystemApp ? $0.name < $1.name : $0.creationDate < $1.creationDate) }
+        let folders = records.map { Self.folderItem(id: $0.id, name: $0.name) }
+        // Klasörlerin varsayılan yeri: sistem uygulamalarının hemen arkası
+        let index = defaultOrder.firstIndex(where: { !$0.isSystemApp }) ?? defaultOrder.count
+        defaultOrder.insert(contentsOf: folders, at: index)
 
         // Kullanıcının kaydettiği sıra varsa onu kullan; yeni uygulamalar sona eklenir
-        let saved = UserDefaults.standard.stringArray(forKey: Self.orderKey) ?? []
         if saved.isEmpty {
             self.apps = defaultOrder
         } else {
-            let byPath = Dictionary(defaultOrder.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
-            let known = Set(saved)
-            self.apps = saved.compactMap { byPath[$0] } + defaultOrder.filter { !known.contains($0.path) }
+            let itemsByPath = Dictionary(defaultOrder.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+            self.apps = saved.compactMap { itemsByPath[$0] } + defaultOrder.filter { !savedSet.contains($0.path) }
         }
+    }
+
+    private static func folderItem(id: String, name: String) -> AppItem {
+        AppItem(name: name, path: id, icon: NSImage(), creationDate: .distantPast, isSystemApp: true, isFolder: true)
+    }
+
+    /// Ana ızgarada ya da bir klasörün içinde, yoluna göre uygulama
+    func item(at path: String) -> AppItem? {
+        if let app = apps.first(where: { $0.path == path }) { return app }
+        for contents in folderApps.values {
+            if let app = contents.first(where: { $0.path == path }) { return app }
+        }
+        return nil
     }
 
     // MARK: - Klavye: ok tuşlarıyla gezinme, Return ile açma
@@ -275,27 +309,84 @@ class LaunchpadViewModel: ObservableObject {
 
     func isMatch(_ app: AppItem) -> Bool {
         if searchText.isEmpty { return true }
-        if app.isFolder { return utilityApps.contains { $0.name.localizedStandardContains(searchText) } }
+        if app.isFolder { return (folderApps[app.path] ?? []).contains { $0.name.localizedStandardContains(searchText) } }
         return app.name.localizedStandardContains(searchText)
     }
 
-    // MARK: - "Diğer" klasörü
+    // MARK: - Klasörler
 
-    func openFolder() {
-        guard !utilityApps.isEmpty else { return }
-        isEditing = false
-        withAnimation(.easeOut(duration: 0.2)) { isFolderOpen = true }
+    /// Açık klasör panelinde gösterilenler. Bir uygulama klasörden dışarı sürüklenirken
+    /// panel kapanana kadar eski liste kalır ki sürükleme hareketi kopmasın.
+    var panelApps: [AppItem] {
+        if isFolderPanelHidden { return frozenPanelApps }
+        return openFolderID.flatMap { folderApps[$0] } ?? []
+    }
+    private var frozenPanelApps: [AppItem] = []
+
+    var openFolderName: String {
+        apps.first(where: { $0.path == openFolderID })?.name ?? ""
+    }
+
+    func renameOpenFolder(_ name: String) {
+        guard let index = apps.firstIndex(where: { $0.path == openFolderID }) else { return }
+        apps[index].name = name
+        saveOrder()
+    }
+
+    func openFolder(_ id: String) {
+        guard !(folderApps[id] ?? []).isEmpty else { return }
+        isFolderPanelHidden = false
+        frozenPanelApps = []
+        withAnimation(.easeOut(duration: 0.2)) { openFolderID = id }
     }
 
     func closeFolder() {
-        withAnimation(.easeOut(duration: 0.2)) { isFolderOpen = false }
+        // Adı boş bırakılan klasör isimsiz kalmasın
+        if isFolderOpen, openFolderName.trimmingCharacters(in: .whitespaces).isEmpty {
+            renameOpenFolder(Self.defaultFolderName)
+        }
+        withAnimation(.easeOut(duration: 0.2)) { openFolderID = nil }
+    }
+
+    // Klasör adı ilk uygulamanın App Store kategorisinden gelir (eski Launchpad'deki gibi)
+    private static let defaultFolderName = "Klasör"
+    private static let categoryNames: [String: String] = [
+        "public.app-category.business": "İş",
+        "public.app-category.developer-tools": "Geliştirici Araçları",
+        "public.app-category.education": "Eğitim",
+        "public.app-category.entertainment": "Eğlence",
+        "public.app-category.finance": "Finans",
+        "public.app-category.games": "Oyunlar",
+        "public.app-category.graphics-design": "Grafik ve Tasarım",
+        "public.app-category.health-fitness": "Sağlık ve Fitness",
+        "public.app-category.lifestyle": "Yaşam Tarzı",
+        "public.app-category.music": "Müzik",
+        "public.app-category.news": "Haberler",
+        "public.app-category.photography": "Fotoğraf",
+        "public.app-category.productivity": "Verimlilik",
+        "public.app-category.reference": "Başvuru",
+        "public.app-category.social-networking": "Sosyal Ağ",
+        "public.app-category.travel": "Seyahat",
+        "public.app-category.utilities": "İzlenceler",
+        "public.app-category.video": "Video",
+        "public.app-category.weather": "Hava Durumu",
+    ]
+
+    private static func folderName(for apps: [AppItem]) -> String {
+        let categories = apps.compactMap {
+            Bundle(url: URL(fileURLWithPath: $0.path))?.infoDictionary?["LSApplicationCategoryType"] as? String
+        }
+        guard let category = categories.first else { return defaultFolderName }
+        // Oyunların alt kategorileri var (action-games, puzzle-games...)
+        if category.hasSuffix("-games") { return categoryNames["public.app-category.games"] ?? defaultFolderName }
+        return categoryNames[category] ?? defaultFolderName
     }
 
     // MARK: - Ayarlar paneli
 
     func openSettings() {
         isEditing = false
-        isFolderOpen = false
+        closeFolder()
         withAnimation(.easeOut(duration: 0.2)) { isSettingsOpen = true }
     }
 
@@ -303,9 +394,10 @@ class LaunchpadViewModel: ObservableObject {
         withAnimation(.easeOut(duration: 0.2)) { isSettingsOpen = false }
     }
 
-    /// Kaydedilmiş simge sırasını siler, varsayılan sıraya döner
+    /// Kaydedilmiş simge sırasını ve klasörleri siler, varsayılan düzene döner
     func resetOrder() {
         UserDefaults.standard.removeObject(forKey: Self.orderKey)
+        UserDefaults.standard.removeObject(forKey: Self.foldersKey)
         loadApps()
     }
 
@@ -317,7 +409,7 @@ class LaunchpadViewModel: ObservableObject {
             forName: NSApplication.didHideNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.isFolderOpen = false
+                self?.closeFolder()
                 self?.isSettingsOpen = false
                 self?.isEditing = false
             }
@@ -360,7 +452,7 @@ class LaunchpadViewModel: ObservableObject {
             open(selected)
         } else if !searchText.isEmpty {
             // Aramada ilk eşleşen gerçek uygulama (klasörün içindekiler dahil)
-            let candidates = apps.filter { !$0.isFolder } + utilityApps
+            let candidates = apps.filter { !$0.isFolder } + apps.filter(\.isFolder).flatMap { folderApps[$0.path] ?? [] }
             if let first = candidates.first(where: { $0.name.localizedStandardContains(searchText) }) {
                 open(first)
             }
@@ -368,7 +460,7 @@ class LaunchpadViewModel: ObservableObject {
     }
 
     func open(_ app: AppItem) {
-        if app.isFolder { openFolder(); return }
+        if app.isFolder { openFolder(app.path); return }
         NSWorkspace.shared.open(URL(fileURLWithPath: app.path))
         LaunchpadPresenter.shared.hide()
     }
@@ -401,42 +493,142 @@ class LaunchpadViewModel: ObservableObject {
     // MARK: - Sürükleyerek yer değiştirme
 
     private static let orderKey = "AppOrder"
+    private static let foldersKey = "AppFolders"
 
     /// Şu an sürüklenen uygulamanın yolu (nil = sürükleme yok)
     @Published var draggingPath: String?
+    /// Sürüklenen uygulama bırakılırsa içine gireceği simge (uygulama → yeni klasör, klasör → içine)
+    @Published var mergeTargetPath: String?
+    /// Klasörden dışarı sürüklerken panel gizlenir; kapatılmaz ki sürükleme hareketi kopmasın
+    @Published var isFolderPanelHidden = false
     let dragOverlay = DragOverlayState()
     /// Her simgenin ekrandaki yeri (yayınlanmaz, sadece hedef bulmak için)
     var iconFrames: [String: CGRect] = [:]
+    /// Açık klasör panelindeki simgelerin ve panelin kendisinin yeri
+    var folderIconFrames: [String: CGRect] = [:]
+    var folderPanelFrame: CGRect = .zero
+    /// Yeni oluşturulan klasör açılınca adı düzenlenmeye hazır gelsin
+    var shouldFocusFolderName = false
 
     private var grabOffset: CGSize = .zero
+    /// Sürükleme bir klasörün içinden başladıysa o klasör
+    private var dragSourceFolderID: String?
     private var edgeWorkItem: DispatchWorkItem?
     private var edgeDirection = 0
     private let edgeZone: CGFloat = 60              // ekran kenarına bu kadar yaklaşınca
     private let edgeDelay: TimeInterval = 0.6       // bu kadar bekleyince sayfa değişir
     private let reorderAnimation = Animation.spring(duration: 0.3, bounce: 0)
 
+    /// İmlecin üzerinde beklediği simge: ortasındaysa içine bırakma, kenarındaysa yer değiştirme
+    private struct HoverTarget: Equatable {
+        let path: String
+        let merge: Bool
+    }
+    private var hoverTarget: HoverTarget?
+    private var hoverWorkItem: DispatchWorkItem?
+    private let reorderDelay: TimeInterval = 0.2    // simgenin kenarında bu kadar bekleyince yer değişir
+    private let mergeDelay: TimeInterval = 0.3      // ortasında bu kadar bekleyince klasörleme vurgusu çıkar
+
+    /// Sürükleme başladıktan sonra fareyi pencereden dinler. Simge başka sayfaya ya da
+    /// klasörden ızgaraya geçince görünümü yeniden oluşur ve SwiftUI'nin sürükleme
+    /// hareketi kopar; bu sayede sürükleme yine de devam eder ve bırakma algılanır.
+    private var dragMouseMonitor: Any?
+    /// Pencere koordinatlarından "launchpad" koordinat alanına geçiş farkı
+    private var windowToLaunchpad: CGSize = .zero
+
     func dragChanged(_ app: AppItem, start: CGPoint, location: CGPoint) {
-        guard searchText.isEmpty, !isPanelOpen else { return }
-        if draggingPath == nil {
-            guard let frame = iconFrames[app.path] else { return }
-            isEditing = true
-            grabOffset = CGSize(width: start.x - frame.midX, height: start.y - frame.midY)
-            dragOverlay.position = CGPoint(x: frame.midX, y: frame.midY)
-            draggingPath = app.path
+        guard searchText.isEmpty, !isPanelOpen, draggingPath == nil,
+              let frame = iconFrames[app.path] else { return }
+        beginDrag(app.path, start: start, location: location, frame: frame)
+    }
+
+    /// Klasör panelinin içindeki bir uygulama sürükleniyor
+    func folderDragChanged(_ app: AppItem, start: CGPoint, location: CGPoint) {
+        guard searchText.isEmpty, let folderID = openFolderID, draggingPath == nil,
+              let frame = folderIconFrames[app.path] else { return }
+        dragSourceFolderID = folderID
+        beginDrag(app.path, start: start, location: location, frame: frame)
+    }
+
+    private func beginDrag(_ path: String, start: CGPoint, location: CGPoint, frame: CGRect) {
+        isEditing = true
+        grabOffset = CGSize(width: start.x - frame.midX, height: start.y - frame.midY)
+        dragOverlay.position = CGPoint(x: frame.midX, y: frame.midY)
+        draggingPath = path
+
+        // Bu hareketi başlatan fare olayıyla iki koordinat alanı arasındaki farkı ölç
+        windowToLaunchpad = .zero
+        if let event = NSApp.currentEvent, let point = Self.windowLocation(of: event) {
+            windowToLaunchpad = CGSize(width: location.x - point.x, height: location.y - point.y)
         }
+        dragMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .leftMouseUp {
+                self.dragEnded()
+            } else if let point = Self.windowLocation(of: event) {
+                self.moveDrag(to: CGPoint(x: point.x + self.windowToLaunchpad.width,
+                                          y: point.y + self.windowToLaunchpad.height))
+            }
+            return event
+        }
+        moveDrag(to: location)
+    }
+
+    /// Fare olayının pencere içindeki yeri (sol üst köşe başlangıç)
+    private static func windowLocation(of event: NSEvent) -> CGPoint? {
+        guard let view = event.window?.contentView else { return nil }
+        let point = view.convert(event.locationInWindow, from: nil)
+        return CGPoint(x: point.x, y: view.isFlipped ? point.y : view.bounds.height - point.y)
+    }
+
+    private func moveDrag(to location: CGPoint) {
         dragOverlay.position = CGPoint(x: location.x - grabOffset.width, y: location.y - grabOffset.height)
-        reorderIfNeeded(at: location)
+        // Klasörün içindeyken sadece klasördeki sıra değişir; panelden çıkınca uygulama klasörden çıkar
+        if let folderID = dragSourceFolderID, !isFolderPanelHidden {
+            if folderPanelFrame.contains(location) {
+                reorderInFolder(folderID, at: location)
+                return
+            }
+            moveOutOfFolder(folderID)
+        }
+        updateHover(at: location)
         handleEdge(at: location)
     }
 
     func dragEnded() {
+        // Hem fare monitörü hem SwiftUI hareketi bildirebilir; sadece ilki işlensin
+        guard let monitor = dragMouseMonitor else { return }
+        NSEvent.removeMonitor(monitor)
+        dragMouseMonitor = nil
         edgeWorkItem?.cancel()
         edgeDirection = 0
         guard let path = draggingPath else { return }
+        let mergeTarget = mergeTargetPath
+        clearHover()
+        let sourceFolder = dragSourceFolderID
+        dragSourceFolderID = nil
+
+        // Simgenin süzüleceği yer: bırakıldığı simge, klasördeki ya da ızgaradaki kendi yuvası
+        var landingFrame: CGRect?
+        var createdFolderID: String?
+        if let target = mergeTarget, let folderID = merge(path, into: target) {
+            landingFrame = iconFrames[target]
+            if folderID != target { createdFolderID = folderID }
+        } else if sourceFolder != nil, !isFolderPanelHidden {
+            landingFrame = folderIconFrames[path]
+        } else {
+            landingFrame = iconFrames[path]
+        }
+
+        // Klasörden dışarı çıkarıldıysa panel artık kapanır; tek uygulama kaldıysa klasör dağılır
+        if let sourceFolder, isFolderPanelHidden {
+            closeFolder()
+            dissolveFolderIfNeeded(sourceFolder)
+        }
         saveOrder()
 
         // Simge bırakıldığı yerden yuvasına süzülsün, sonra gerçek simge görünsün
-        if let frame = iconFrames[path] {
+        if let frame = landingFrame {
             withAnimation(reorderAnimation) {
                 dragOverlay.position = CGPoint(x: frame.midX, y: frame.midY)
             }
@@ -447,23 +639,136 @@ class LaunchpadViewModel: ObservableObject {
         } else {
             draggingPath = nil
         }
+
+        // Yeni klasör açılsın ve adı düzenlenebilsin (eski Launchpad'deki gibi)
+        if let createdFolderID {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.shouldFocusFolderName = true
+                self?.openFolder(createdFolderID)
+            }
+        }
     }
 
-    private func reorderIfNeeded(at location: CGPoint) {
+    // MARK: Izgarada hedef bulma
+
+    private func updateHover(at location: CGPoint) {
+        guard let dragging = draggingPath else { return }
+        let draggingFolder = apps.first(where: { $0.path == dragging })?.isFolder ?? false
+
+        // Sadece bulunduğun sayfadaki simgelere bak (diğer sayfaların yerleri ekran dışında)
+        let start = currentPage * appsPerPage
+        let pageApps = start < apps.count ? apps[start..<min(start + appsPerPage, apps.count)] : []
+        var newTarget: HoverTarget?
+        for app in pageApps where app.path != dragging {
+            guard let frame = iconFrames[app.path], frame.contains(location) else { continue }
+            // Simge resminin ortası; klasörler başka bir şeyin içine giremez
+            let iconSize = CGFloat(settings.iconSize)
+            let center = CGPoint(x: frame.midX, y: frame.minY + iconSize / 2)
+            let half = iconSize * 0.3
+            let inCenter = !draggingFolder && abs(location.x - center.x) < half && abs(location.y - center.y) < half
+            newTarget = HoverTarget(path: app.path, merge: inCenter)
+            break
+        }
+
+        guard newTarget != hoverTarget else { return }
+        hoverTarget = newTarget
+        hoverWorkItem?.cancel()
+        if mergeTargetPath != nil {
+            withAnimation(.easeOut(duration: 0.15)) { mergeTargetPath = nil }
+        }
+        guard let target = newTarget else { return }
+
+        // Simgelerin üzerinden geçerken hemen bir şey olmasın; kısa bir süre bekleyince olsun
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.hoverTarget == target else { return }
+            if target.merge {
+                withAnimation(.easeOut(duration: 0.15)) { self.mergeTargetPath = target.path }
+            } else {
+                self.reorder(to: target.path)
+            }
+        }
+        hoverWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + (target.merge ? mergeDelay : reorderDelay), execute: item)
+    }
+
+    private func clearHover() {
+        hoverWorkItem?.cancel()
+        hoverTarget = nil
+        mergeTargetPath = nil
+    }
+
+    private func reorder(to targetPath: String) {
         guard let dragging = draggingPath,
-              let from = apps.firstIndex(where: { $0.path == dragging }) else { return }
-
-        // İmlecin altındaki simge (kenar paylarında değiştirme, titreşmesin)
-        guard let targetPath = iconFrames.first(where: { entry in
-                  entry.key != dragging &&
-                  entry.value.insetBy(dx: entry.value.width * 0.2, dy: entry.value.height * 0.2).contains(location)
-              })?.key,
-              let to = apps.firstIndex(where: { $0.path == targetPath }),
-              to / appsPerPage == currentPage else { return }
-
+              let from = apps.firstIndex(where: { $0.path == dragging }),
+              let to = apps.firstIndex(where: { $0.path == targetPath }) else { return }
         withAnimation(reorderAnimation) {
             let item = apps.remove(at: from)
             apps.insert(item, at: to)
+        }
+    }
+
+    // MARK: Klasöre koyma / klasörden çıkarma
+
+    /// Sürüklenen uygulamayı hedefe bırakır: hedef klasörse içine eklenir, uygulamaysa
+    /// ikisinden yeni bir klasör oluşur. İçine girdiği klasörün kimliğini döndürür.
+    private func merge(_ path: String, into targetPath: String) -> String? {
+        guard let from = apps.firstIndex(where: { $0.path == path }), !apps[from].isFolder,
+              let targetIndex = apps.firstIndex(where: { $0.path == targetPath }) else { return nil }
+        let app = apps[from]
+        let target = apps[targetIndex]
+        let folderID = target.isFolder ? target.path : "folder://" + UUID().uuidString
+
+        withAnimation(reorderAnimation) {
+            if target.isFolder {
+                folderApps[folderID, default: []].append(app)
+            } else {
+                // Yeni klasör hedef uygulamanın yerini alır
+                folderApps[folderID] = [target, app]
+                apps[targetIndex] = Self.folderItem(id: folderID, name: Self.folderName(for: [target, app]))
+            }
+            apps.remove(at: from)
+        }
+        return folderID
+    }
+
+    private func reorderInFolder(_ folderID: String, at location: CGPoint) {
+        guard let dragging = draggingPath, var items = folderApps[folderID],
+              let from = items.firstIndex(where: { $0.path == dragging }),
+              let to = items.firstIndex(where: { item in
+                  guard item.path != dragging, let frame = folderIconFrames[item.path] else { return false }
+                  // Kenar paylarında değiştirme, titreşmesin
+                  return frame.insetBy(dx: frame.width * 0.2, dy: frame.height * 0.2).contains(location)
+              }) else { return }
+        withAnimation(reorderAnimation) {
+            let item = items.remove(at: from)
+            items.insert(item, at: to)
+            folderApps[folderID] = items
+        }
+    }
+
+    /// Uygulama panelin dışına sürüklendi: klasörden çıkıp ızgarada klasörün hemen arkasına girer,
+    /// oradan sürüklenmeye devam eder
+    private func moveOutOfFolder(_ folderID: String) {
+        guard let dragging = draggingPath,
+              let app = folderApps[folderID]?.first(where: { $0.path == dragging }) else { return }
+        frozenPanelApps = panelApps
+        folderApps[folderID]?.removeAll { $0.path == dragging }
+        let index = apps.firstIndex(where: { $0.path == folderID }).map { $0 + 1 } ?? apps.count
+        apps.insert(app, at: index)
+        withAnimation(.easeOut(duration: 0.2)) { isFolderPanelHidden = true }
+    }
+
+    /// İçinde tek uygulama kalan klasör o uygulamaya dönüşür, boş kalan kaldırılır
+    private func dissolveFolderIfNeeded(_ folderID: String) {
+        let contents = folderApps[folderID] ?? []
+        guard contents.count <= 1, let index = apps.firstIndex(where: { $0.path == folderID }) else { return }
+        withAnimation(reorderAnimation) {
+            if let last = contents.first {
+                apps[index] = last
+            } else {
+                apps.remove(at: index)
+            }
+            folderApps[folderID] = nil
         }
     }
 
@@ -482,6 +787,7 @@ class LaunchpadViewModel: ObservableObject {
             let before = self.currentPage
             self.turnPage(direction: direction)
             if self.currentPage != before {
+                self.clearHover()
                 // Simgeyi yeni sayfaya taşı: ileri giderken başına, geri giderken sonuna
                 self.moveDragged(toPage: self.currentPage, atStart: direction > 0)
             }
@@ -505,6 +811,18 @@ class LaunchpadViewModel: ObservableObject {
 
     private func saveOrder() {
         UserDefaults.standard.set(apps.map(\.path), forKey: Self.orderKey)
+        let records = apps.filter(\.isFolder).map {
+            FolderRecord(id: $0.path, name: $0.name, appPaths: (folderApps[$0.path] ?? []).map(\.path))
+        }
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: Self.foldersKey)
+        }
+    }
+
+    /// Kaydedilmiş klasörler; hiç kayıt yoksa nil (ilk açılış)
+    private func savedFolders() -> [FolderRecord]? {
+        guard let data = UserDefaults.standard.data(forKey: Self.foldersKey) else { return nil }
+        return try? JSONDecoder().decode([FolderRecord].self, from: data)
     }
     
     /// Silmeden önce eski Launchpad'deki gibi onay sorar

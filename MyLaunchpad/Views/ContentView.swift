@@ -73,32 +73,36 @@ struct ContentView: View {
             
             Group {
                 Button(action: {
-                    if vm.isEditing { vm.isEditing = false }
-                    else if vm.isSettingsOpen { vm.closeSettings() }
+                    if vm.isSettingsOpen { vm.closeSettings() }
                     else if vm.isFolderOpen { vm.closeFolder() }
+                    else if vm.isEditing { vm.isEditing = false }
                     else if !vm.searchText.isEmpty { vm.searchText = "" }
                     else { LaunchpadPresenter.shared.hide() }
                 }) { EmptyView() }.keyboardShortcut(.escape, modifiers: [])
                 
-                // Ok tuşları: uygulamalar arasında gezin
-                Button(action: { vm.moveSelection(dx: 1, dy: 0) }) { EmptyView() }
-                    .keyboardShortcut(.rightArrow, modifiers: [])
-                Button(action: { vm.moveSelection(dx: -1, dy: 0) }) { EmptyView() }
-                    .keyboardShortcut(.leftArrow, modifiers: [])
-                Button(action: { vm.moveSelection(dx: 0, dy: 1) }) { EmptyView() }
-                    .keyboardShortcut(.downArrow, modifiers: [])
-                Button(action: { vm.moveSelection(dx: 0, dy: -1) }) { EmptyView() }
-                    .keyboardShortcut(.upArrow, modifiers: [])
+                // Panel açıkken bu tuşlar panele (klasör adı alanına) kalsın
+                Group {
+                    // Ok tuşları: uygulamalar arasında gezin
+                    Button(action: { vm.moveSelection(dx: 1, dy: 0) }) { EmptyView() }
+                        .keyboardShortcut(.rightArrow, modifiers: [])
+                    Button(action: { vm.moveSelection(dx: -1, dy: 0) }) { EmptyView() }
+                        .keyboardShortcut(.leftArrow, modifiers: [])
+                    Button(action: { vm.moveSelection(dx: 0, dy: 1) }) { EmptyView() }
+                        .keyboardShortcut(.downArrow, modifiers: [])
+                    Button(action: { vm.moveSelection(dx: 0, dy: -1) }) { EmptyView() }
+                        .keyboardShortcut(.upArrow, modifiers: [])
 
-                // Return: seçili (ya da aramada ilk eşleşen) uygulamayı aç
-                Button(action: { vm.openSelected() }) { EmptyView() }
-                    .keyboardShortcut(.return, modifiers: [])
+                    // Return: seçili (ya da aramada ilk eşleşen) uygulamayı aç
+                    Button(action: { vm.openSelected() }) { EmptyView() }
+                        .keyboardShortcut(.return, modifiers: [])
 
-                // Cmd+Sol/Sağ Ok: sayfa değiştir
-                Button(action: { vm.turnPage(direction: 1) }) { EmptyView() }
-                    .keyboardShortcut(.rightArrow, modifiers: .command)
-                Button(action: { vm.turnPage(direction: -1) }) { EmptyView() }
-                    .keyboardShortcut(.leftArrow, modifiers: .command)
+                    // Cmd+Sol/Sağ Ok: sayfa değiştir
+                    Button(action: { vm.turnPage(direction: 1) }) { EmptyView() }
+                        .keyboardShortcut(.rightArrow, modifiers: .command)
+                    Button(action: { vm.turnPage(direction: -1) }) { EmptyView() }
+                        .keyboardShortcut(.leftArrow, modifiers: .command)
+                }
+                .disabled(vm.isPanelOpen)
 
                 // Cmd+,: ayarlar
                 Button(action: { vm.openSettings() }) { EmptyView() }
@@ -140,12 +144,12 @@ struct DraggedIconOverlay: View {
     @ObservedObject var overlay: DragOverlayState
 
     var body: some View {
-        if let path = vm.draggingPath, let app = vm.apps.first(where: { $0.path == path }) {
+        if let path = vm.draggingPath, let app = vm.item(at: path) {
             let size = SettingsStore.shared.iconSize
             VStack(spacing: 12) {
                 Group {
                     if app.isFolder {
-                        FolderIconView(apps: Array(vm.utilityApps.prefix(9)), size: size)
+                        FolderIconView(apps: Array((vm.folderApps[app.path] ?? []).prefix(9)), size: size)
                     } else {
                         Image(nsImage: app.icon).resizable().scaledToFit()
                     }
@@ -166,9 +170,10 @@ struct DraggedIconOverlay: View {
     }
 }
 
-/// "Diğer" klasörü açılınca ortada beliren panel
+/// Bir klasör açılınca ortada beliren panel
 struct FolderPanelView: View {
     @ObservedObject var vm: LaunchpadViewModel
+    @FocusState private var isNameFocused: Bool
     private let columns = Array(repeating: GridItem(.fixed(110), spacing: 20), count: 6)
 
     var body: some View {
@@ -180,13 +185,21 @@ struct FolderPanelView: View {
                 .onTapGesture { vm.closeFolder() }
 
             VStack(spacing: 24) {
-                Text(LaunchpadViewModel.utilitiesFolderName)
-                    .font(.system(size: 28, weight: .semibold))
-                    .foregroundColor(.white)
+                // Klasör adı: tıklayıp değiştirilebilir
+                TextField("Klasör adı", text: Binding(
+                    get: { vm.openFolderName },
+                    set: { vm.renameOpenFolder($0) }
+                ))
+                .textFieldStyle(.plain)
+                .font(.system(size: 28, weight: .semibold))
+                .foregroundColor(.white)
+                .multilineTextAlignment(.center)
+                .focused($isNameFocused)
+                .onSubmit { isNameFocused = false }
 
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 30) {
-                        ForEach(vm.utilityApps) { app in
+                        ForEach(vm.panelApps) { app in
                             VStack(spacing: 10) {
                                 Image(nsImage: app.icon)
                                     .resizable()
@@ -199,9 +212,23 @@ struct FolderPanelView: View {
                                     .multilineTextAlignment(.center)
                             }
                             .frame(width: 110)
-                            .opacity(vm.searchText.isEmpty || app.name.localizedStandardContains(vm.searchText) ? 1 : 0.25)
+                            .opacity(vm.draggingPath == app.path ? 0 :
+                                        (vm.searchText.isEmpty || app.name.localizedStandardContains(vm.searchText) ? 1 : 0.25))
                             .contentShape(Rectangle())
+                            // Klasörde sıralama; panelin dışına sürükleyince klasörden çıkar
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 4, coordinateSpace: .named("launchpad"))
+                                    .onChanged { value in
+                                        vm.folderDragChanged(app, start: value.startLocation, location: value.location)
+                                    }
+                                    .onEnded { _ in vm.dragEnded() }
+                            )
                             .onTapGesture { vm.open(app) }
+                            .onGeometryChange(for: CGRect.self) { proxy in
+                                proxy.frame(in: .named("launchpad"))
+                            } action: { frame in
+                                vm.folderIconFrames[app.path] = frame
+                            }
                         }
                     }
                     .padding(.vertical, 4)
@@ -211,6 +238,19 @@ struct FolderPanelView: View {
             .padding(36)
             .frame(width: 820)
             .background(RoundedRectangle(cornerRadius: 28).fill(.ultraThinMaterial))
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .named("launchpad"))
+            } action: { frame in
+                vm.folderPanelFrame = frame
+            }
+        }
+        // Uygulama dışarı sürüklenirken panel görünmez olur ama sürükleme bitene kadar yerinde kalır
+        .opacity(vm.isFolderPanelHidden ? 0 : 1)
+        .onAppear {
+            if vm.shouldFocusFolderName {
+                vm.shouldFocusFolderName = false
+                isNameFocused = true
+            }
         }
     }
 }

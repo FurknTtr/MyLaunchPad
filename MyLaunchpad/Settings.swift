@@ -20,6 +20,7 @@ final class SettingsStore: ObservableObject {
         static let openCloseDuration: Double = 0.35
         static let snapDuration: Double = 0.6
         static let scrollSensitivity: Double = 2.4
+        static let thumbMinShare: Double = GestureMonitor.defaultThumbMinShare
     }
 
     private let defaults = UserDefaults.standard
@@ -30,6 +31,8 @@ final class SettingsStore: ObservableObject {
     @Published var openCloseDuration: Double { didSet { defaults.set(openCloseDuration, forKey: "settings.openCloseDuration") } }
     @Published var snapDuration: Double { didSet { defaults.set(snapDuration, forKey: "settings.snapDuration") } }
     @Published var scrollSensitivity: Double { didSet { defaults.set(scrollSensitivity, forKey: "settings.scrollSensitivity") } }
+    /// GestureMonitor bu değeri UserDefaults'tan doğrudan okur
+    @Published var thumbMinShare: Double { didSet { defaults.set(thumbMinShare, forKey: GestureMonitor.thumbMinShareKey) } }
 
     var appsPerPage: Int { columns * rows }
 
@@ -40,6 +43,7 @@ final class SettingsStore: ObservableObject {
         openCloseDuration = defaults.object(forKey: "settings.openCloseDuration") as? Double ?? Default.openCloseDuration
         snapDuration = defaults.object(forKey: "settings.snapDuration") as? Double ?? Default.snapDuration
         scrollSensitivity = defaults.object(forKey: "settings.scrollSensitivity") as? Double ?? Default.scrollSensitivity
+        thumbMinShare = defaults.object(forKey: GestureMonitor.thumbMinShareKey) as? Double ?? Default.thumbMinShare
     }
 
     func resetToDefaults() {
@@ -49,6 +53,7 @@ final class SettingsStore: ObservableObject {
         openCloseDuration = Default.openCloseDuration
         snapDuration = Default.snapDuration
         scrollSensitivity = Default.scrollSensitivity
+        thumbMinShare = Default.thumbMinShare
     }
 
     // MARK: - Mac açılınca başlat
@@ -124,12 +129,17 @@ struct SettingsPanelView: View {
                           display: String(format: "%.2f sn", settings.snapDuration))
                 sliderRow("Kaydırma hassasiyeti", value: $settings.scrollSensitivity, in: 1.0...4.0, step: 0.1,
                           display: String(format: "x%.1f", settings.scrollSensitivity))
+                sliderRow("Pinch için başparmak hareketi", value: $settings.thumbMinShare, in: 0...0.6, step: 0.05,
+                          display: settings.thumbMinShare == 0 ? "Kapalı" : "%\(Int((settings.thumbMinShare * 100).rounded()))")
+                Text("Başparmak bu kadar hareket etmezse pinch sayılmaz; üç parmak kaydırması (Exposé, Mission Control) ile karışmaz. Yükselttikçe daha seçici olur.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
                 Divider().padding(.vertical, 4)
                 HStack {
                     Button("Varsayılanlara dön") { settings.resetToDefaults() }
                     Spacer()
-                    Button("Simge sırasını sıfırla") { vm.resetOrder() }
+                    Button("Sırayı ve klasörleri sıfırla") { vm.resetOrder() }
                 }
                 Text("Cmd+, ile açılır, Esc ile kapanır.")
                     .font(.caption)
