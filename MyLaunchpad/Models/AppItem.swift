@@ -9,7 +9,8 @@
 import Foundation
 import AppKit
 
-struct AppItem: Identifiable {
+/// nonisolated: uygulama taraması arka planda yapıldığı için orada da oluşturulabilmeli
+nonisolated struct AppItem: Identifiable, Sendable {
     // Kimlik olarak dosya yolu: liste yenilendiğinde mevcut simgeler
     // baştan çizilmez, sadece eklenen/silinen değişir
     var id: String { path }

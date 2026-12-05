@@ -29,6 +29,9 @@ struct AppIconView: View {
                     }
                     .scaleEffect(isMergeTarget ? 1.08 : 1)
                     .rotationEffect(.degrees(vm.isEditing && match ? 2.5 : 0))
+                    // Titreme sadece isEditing değişince başlar: o anda simgeler yer değiştirmez.
+                    // repeatForever, başladığı anda olan konum değişikliğini de sonsuza tekrarlar;
+                    // sayfa değişimine bağlanırsa simgeler sağa sola savrulur.
                     .animation(vm.isEditing && match ? .linear(duration: 0.12).repeatForever(autoreverses: true) : .default, value: vm.isEditing)
                 
                 Text(app.name)
@@ -63,6 +66,7 @@ struct AppIconView: View {
                     vm.open(app) // klasörse paneli açar
                 }
             }
+            .contextMenu { AppContextMenu(app: app, vm: vm) }
             
             if vm.isEditing && !app.isSystemApp && match {
                 Button(action: { vm.confirmDelete(app) }) {
@@ -84,6 +88,9 @@ struct AppIconView: View {
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named("launchpad"))
         } action: { frame in
+            // Parmakla kaydırırken bütün simgelerin yeri her karede değişir; o sırada yazılmaz.
+            // Sayfa yerine oturunca (dragOffset = 0) son yer yazılır.
+            guard vm.dragOffset == 0 else { return }
             vm.iconFrames[app.path] = frame
         }
     }
@@ -97,6 +104,24 @@ struct AppIconView: View {
             Image(nsImage: app.icon)
                 .resizable()
                 .scaledToFit()
+        }
+    }
+}
+
+/// Simgeye sağ tıklayınca açılan menü (ızgarada ve klasör panelinde aynı)
+struct AppContextMenu: View {
+    let app: AppItem
+    let vm: LaunchpadViewModel
+
+    var body: some View {
+        Button(app.isFolder ? "Klasörü Aç" : "Aç") { vm.open(app) }
+        if !app.isFolder {
+            Button("Finder'da Göster") { vm.revealInFinder(app) }
+            // Sistem uygulamaları silinemez (titreme modundaki X ile aynı kural)
+            if !app.isSystemApp {
+                Divider()
+                Button("Çöp Sepeti'ne Taşı", role: .destructive) { vm.confirmDelete(app) }
+            }
         }
     }
 }

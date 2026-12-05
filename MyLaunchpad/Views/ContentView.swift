@@ -38,31 +38,17 @@ struct ContentView: View {
             .padding(32)
             
             GeometryReader { geo in
-                // Aramada sadece eşleşenler, öne gelenler ilk sırada
-                let pages = vm.displayedApps.chunked(into: settings.appsPerPage)
-                let safePage = min(max(0, vm.currentPage), max(0, pages.count - 1))
-                let columns = Array(repeating: GridItem(.flexible(), spacing: 20), count: settings.columns)
-                // Satır aralığı ekran yüksekliğine göre: satır sayısı ya da simge boyutu artınca ekrana sığsın
-                let cellHeight = settings.iconSize + 12 + 36
-                let available = geo.size.height - 180
-                let rowCount = CGFloat(settings.rows)
-                let rowSpacing = max(12, min(60, (available - rowCount * cellHeight) / max(rowCount - 1, 1)))
-                
-                HStack(spacing: 0) {
-                    ForEach(Array(pages.enumerated()), id: \.offset) { idx, pageApps in
-                        LazyVGrid(columns: columns, spacing: rowSpacing) {
-                            ForEach(pageApps) { app in
-                                let match = vm.isMatch(app)
-                                AppIconView(app: app, match: match, vm: vm, iconSize: settings.iconSize)
-                            }
-                        }
-                        .padding(.top, 90).padding(.horizontal, 80).frame(width: geo.size.width, height: geo.size.height, alignment: .top).id(idx)
-                    }
-                }
-                .frame(width: geo.size.width, alignment: .leading)
-                .offset(x: -CGFloat(safePage) * geo.size.width + vm.dragOffset)
-                .onAppear { vm.pageWidth = geo.size.width }
-                .onChange(of: geo.size.width) { _, newWidth in vm.pageWidth = newWidth }
+                // Bu closure kaydırırken her karede çalışır; sadece ucuz işler burada.
+                // Simge ızgarası PagesView'da, girdileri değişmediği için yeniden kurulmaz.
+                let perPage = settings.appsPerPage
+                let pageCount = max(1, (vm.displayedApps.count + perPage - 1) / perPage)
+                let safePage = min(max(0, vm.currentPage), pageCount - 1)
+
+                PagesView(vm: vm, size: geo.size)
+                    .frame(width: geo.size.width, alignment: .leading)
+                    .offset(x: -CGFloat(safePage) * geo.size.width + vm.dragOffset)
+                    .onAppear { vm.pageWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, newWidth in vm.pageWidth = newWidth }
             }
             
             VStack {
@@ -136,6 +122,38 @@ struct ContentView: View {
         .onDisappear { vm.cleanup() }
         // Sütun/satır değişince sayfa sayısı değişir; bulunduğun sayfa geçerli kalsın
         .onChange(of: settings.appsPerPage) { _, _ in vm.goToPage(vm.currentPage) }
+    }
+}
+
+/// Yan yana dizilmiş bütün sayfalar. Kaydırma (offset) dışarıda uygulanıyor; böylece
+/// parmak hareket ettikçe sayfalar ve simgeler yeniden hesaplanmıyor.
+struct PagesView: View {
+    let vm: LaunchpadViewModel
+    let size: CGSize
+    private let settings = SettingsStore.shared
+
+    var body: some View {
+        // Aramada sadece eşleşenler, öne gelenler ilk sırada
+        let pages = vm.displayedApps.chunked(into: settings.appsPerPage)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 20), count: settings.columns)
+        // Satır aralığı ekran yüksekliğine göre: satır sayısı ya da simge boyutu artınca ekrana sığsın
+        let cellHeight = settings.iconSize + 12 + 36
+        let available = size.height - 180
+        let rowCount = CGFloat(settings.rows)
+        let rowSpacing = max(12, min(60, (available - rowCount * cellHeight) / max(rowCount - 1, 1)))
+
+        HStack(spacing: 0) {
+            ForEach(Array(pages.enumerated()), id: \.offset) { idx, pageApps in
+                LazyVGrid(columns: columns, spacing: rowSpacing) {
+                    ForEach(pageApps) { app in
+                        let match = vm.isMatch(app)
+                        AppIconView(app: app, match: match, vm: vm, iconSize: settings.iconSize)
+                    }
+                }
+                .padding(.top, 90).padding(.horizontal, 80).frame(width: size.width, height: size.height, alignment: .top)
+                .id(idx)
+            }
+        }
     }
 }
 
@@ -225,6 +243,7 @@ struct FolderPanelView: View {
                                     .onEnded { _ in vm.dragEnded() }
                             )
                             .onTapGesture { vm.open(app) }
+                            .contextMenu { AppContextMenu(app: app, vm: vm) }
                             .onGeometryChange(for: CGRect.self) { proxy in
                                 proxy.frame(in: .named("launchpad"))
                             } action: { frame in

@@ -150,9 +150,14 @@ final class LaunchpadViewModel {
         }
         velocity = 0
 
+        let before = currentPage
         withAnimation(.interpolatingSpring(duration: settings.snapDuration, bounce: 0, initialVelocity: relativeVelocity)) {
             currentPage = target
             dragOffset = 0
+        }
+        // Elinde simge varken kaydırarak sayfa değiştirildiyse simge de yeni sayfaya geçsin
+        if draggingPath != nil, target != before {
+            draggedDidChangePage(forward: target > before)
         }
     }
 
@@ -219,9 +224,25 @@ final class LaunchpadViewModel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
     }
     
+    /// Üst üste başlayan yüklemelerden sadece en sonuncusu uygulansın
+    @ObservationIgnored private var loadGeneration = 0
+
     func loadApps() {
         // Sürükleme sırasında liste değişmesin; bırakınca zaten kaydedilecek
         if draggingPath != nil { scheduleReload(); return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        // Klasör tarama ve simge okuma arka planda; ana thread (animasyonlar) takılmasın
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) { Self.scanApplications() }.value
+            guard generation == self.loadGeneration else { return }
+            if self.draggingPath != nil { self.scheduleReload(); return }
+            self.applyLoadedApps(loaded)
+        }
+    }
+
+    /// Uygulama klasörlerini tarar (arka plan thread'inde çalışır)
+    nonisolated private static func scanApplications() -> [AppItem] {
         let fm = FileManager.default
         let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities", "\(NSHomeDirectory())/Applications"]
         var loaded: [AppItem] = [], added: Set<String> = []
@@ -229,15 +250,29 @@ final class LaunchpadViewModel {
             let url = URL(fileURLWithPath: dir)
             if let urls = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
                 for u in urls where u.pathExtension == "app" {
-                    let name = u.deletingPathExtension().lastPathComponent
-                    if !added.contains(name) {
+                    // Aynı uygulamanın iki kopyası varsa ilki alınır (dosya adına göre)
+                    let fileName = u.deletingPathExtension().lastPathComponent
+                    if !added.contains(fileName) {
                         let attrs = try? fm.attributesOfItem(atPath: u.path)
-                        loaded.append(AppItem(name: name, path: u.path, icon: NSWorkspace.shared.icon(forFile: u.path), creationDate: attrs?[.creationDate] as? Date ?? Date.distantPast, isSystemApp: u.path.hasPrefix("/System")))
-                        added.insert(name)
+                        loaded.append(AppItem(name: displayName(of: u, fileName: fileName), path: u.path, icon: NSWorkspace.shared.icon(forFile: u.path), creationDate: attrs?[.creationDate] as? Date ?? Date.distantPast, isSystemApp: u.path.hasPrefix("/System")))
+                        added.insert(fileName)
                     }
                 }
             }
         }
+        return loaded
+    }
+
+    /// Finder'da görünen (sistem diline göre çevrilmiş) ad: "Calculator" yerine "Hesap Makinesi"
+    nonisolated private static func displayName(of url: URL, fileName: String) -> String {
+        var name = FileManager.default.displayName(atPath: url.path)
+        // "Tüm dosya uzantılarını göster" açıksa ad ".app" ile gelir
+        if name.hasSuffix(".app") { name = String(name.dropLast(4)) }
+        return name.isEmpty ? fileName : name
+    }
+
+    /// Taranan uygulamaları kayıtlı sıra ve klasörlerle birleştirip ızgaraya yerleştirir
+    private func applyLoadedApps(_ loaded: [AppItem]) {
         let byPath = Dictionary(loaded.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
         let saved = UserDefaults.standard.stringArray(forKey: Self.orderKey) ?? []
         let savedSet = Set(saved)
@@ -507,6 +542,12 @@ final class LaunchpadViewModel {
         LaunchpadPresenter.shared.hide()
     }
 
+    /// Sağ tık → Finder'da Göster: uygulamayı Finder'da seçili gösterir, Launchpad kapanır
+    func revealInFinder(_ app: AppItem) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: app.path)])
+        LaunchpadPresenter.shared.hide()
+    }
+
     // MARK: - Option tuşu: basılı tutarken titreme modu
 
     @ObservationIgnored private var optionMonitor: Any?
@@ -544,7 +585,8 @@ final class LaunchpadViewModel {
     /// Klasörden dışarı sürüklerken panel gizlenir; kapatılmaz ki sürükleme hareketi kopmasın
     var isFolderPanelHidden = false
     let dragOverlay = DragOverlayState()
-    /// Her simgenin ekrandaki yeri (izlenmez, sadece hedef bulmak için)
+    /// Her simgenin ekrandaki yeri (izlenmez, sadece hedef bulmak için).
+    /// Parmakla kaydırma sırasında güncellenmez, sayfa yerine oturunca güncellenir (bkz. AppIconView).
     @ObservationIgnored var iconFrames: [String: CGRect] = [:]
     /// Açık klasör panelindeki simgelerin ve panelin kendisinin yeri
     @ObservationIgnored var folderIconFrames: [String: CGRect] = [:]
@@ -559,6 +601,11 @@ final class LaunchpadViewModel {
     @ObservationIgnored private var edgeDirection = 0
     private let edgeZone: CGFloat = 60              // ekran kenarına bu kadar yaklaşınca
     private let edgeDelay: TimeInterval = 0.6       // bu kadar bekleyince sayfa değişir
+    /// Kenarda kalmaya devam edince sonraki sayfa için bekleme (geçiş animasyonu dahil).
+    /// İmleç ekran kenarına dayanıp orada kaldığı için kısa olursa sayfalar art arda atlanır.
+    private let edgeRepeatDelay: TimeInterval = 1.2
+    /// Sayfa değiştikten sonra yeni sayfa yerine oturana kadar yer değiştirme yapılmaz
+    @ObservationIgnored private var hoverLockedUntil: TimeInterval = 0
     private let reorderAnimation = Animation.spring(duration: 0.3, bounce: 0)
 
     /// İmlecin üzerinde beklediği simge: ortasındaysa içine bırakma, kenarındaysa yer değiştirme
@@ -695,6 +742,12 @@ final class LaunchpadViewModel {
 
     private func updateHover(at location: CGPoint) {
         guard let dragging = draggingPath else { return }
+        // Sayfalar hareket halindeyken (kaydırma ya da geçiş animasyonu) simgelerin
+        // ekrandaki yeri kayıtlı yerleriyle uyuşmaz; yanlış simgeyle yer değiştirmesin
+        if isDragging || dragOffset != 0 || ProcessInfo.processInfo.systemUptime < hoverLockedUntil {
+            if hoverTarget != nil { clearHover() }
+            return
+        }
         let draggingFolder = apps.first(where: { $0.path == dragging })?.isFolder ?? false
 
         // Sadece bulunduğun sayfadaki simgelere bak (diğer sayfaların yerleri ekran dışında)
@@ -819,25 +872,32 @@ final class LaunchpadViewModel {
         guard direction != edgeDirection else { return }
         edgeDirection = direction
         edgeWorkItem?.cancel()
-        if direction != 0 { scheduleEdgeTurn() }
+        if direction != 0 { scheduleEdgeTurn(after: edgeDelay) }
     }
 
-    private func scheduleEdgeTurn() {
+    private func scheduleEdgeTurn(after delay: TimeInterval) {
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.draggingPath != nil, self.edgeDirection != 0 else { return }
             let direction = self.edgeDirection
             let before = self.currentPage
             self.turnPage(direction: direction)
             if self.currentPage != before {
-                self.clearHover()
-                // Simgeyi yeni sayfaya taşı: ileri giderken başına, geri giderken sonuna
-                self.moveDragged(toPage: self.currentPage, atStart: direction > 0)
+                self.draggedDidChangePage(forward: direction > 0)
             }
-            // Kenarda beklemeye devam ederse bir sonraki sayfaya da geç
-            self.scheduleEdgeTurn()
+            // Kenarda beklemeye devam ederse bir sonraki sayfaya da geç (daha uzun bekleyerek)
+            self.scheduleEdgeTurn(after: self.edgeRepeatDelay)
         }
         edgeWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + edgeDelay, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    /// Simge sürüklenirken sayfa değişti: simgeyi yeni sayfaya taşı (ileri giderken başına,
+    /// geri giderken sonuna) ve sayfa yerine oturana kadar yer değiştirmeyi durdur
+    private func draggedDidChangePage(forward: Bool) {
+        clearHover()
+        // Kenardan geçiş 0,5 sn, kaydırarak geçiş ayarlardaki oturma süresi kadar sürer
+        hoverLockedUntil = ProcessInfo.processInfo.systemUptime + max(0.5, settings.snapDuration)
+        moveDragged(toPage: currentPage, atStart: forward)
     }
 
     private func moveDragged(toPage page: Int, atStart: Bool) {
@@ -891,7 +951,11 @@ final class LaunchpadViewModel {
 
     func deleteApp(_ app: AppItem) {
         NSWorkspace.shared.recycle([URL(fileURLWithPath: app.path)]) { _, _ in
-            DispatchQueue.main.async { self.apps.removeAll { $0.id == app.id } }
+            DispatchQueue.main.async {
+                self.apps.removeAll { $0.id == app.id }
+                // Sağ tık menüsüyle klasörün içinden de silinebilir
+                for key in self.folderApps.keys { self.folderApps[key]?.removeAll { $0.id == app.id } }
+            }
         }
     }
 }
