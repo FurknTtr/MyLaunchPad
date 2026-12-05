@@ -11,7 +11,7 @@ import AppKit
 struct AppIconView: View {
     let app: AppItem
     let match: Bool
-    @ObservedObject var vm: LaunchpadViewModel
+    let vm: LaunchpadViewModel
     var iconSize: Double = SettingsStore.Default.iconSize
     @State private var isHoveringX = false
     

@@ -7,51 +7,55 @@
 
 import SwiftUI
 import AppKit
-import Combine
+import Observation
 
 /// Sürüklenen simgenin ekrandaki konumu. Ayrı tutuluyor ki fare her kıpırdadığında
 /// bütün simge ızgarası değil, sadece sürüklenen simge yeniden çizilsin.
-final class DragOverlayState: ObservableObject {
-    @Published var position: CGPoint = .zero
+@Observable
+final class DragOverlayState {
+    var position: CGPoint = .zero
 }
 
-class LaunchpadViewModel: ObservableObject {
-    @Published var apps: [AppItem] = []
-    @Published var currentPage: Int = 0 {
+@Observable
+final class LaunchpadViewModel {
+    var apps: [AppItem] = []
+    var currentPage: Int = 0 {
         didSet {
             UserDefaults.standard.set(currentPage, forKey: "LastLaunchpadPage")
             moveSelectionToCurrentPage()
         }
     }
-    @Published var isEditing = false
+    var isEditing = false
     /// Klasörlerin içindekiler (anahtar: klasör kimliği) ve şu an açık olan klasör
-    @Published var folderApps: [String: [AppItem]] = [:]
-    @Published var openFolderID: String?
+    var folderApps: [String: [AppItem]] = [:]
+    var openFolderID: String?
     var isFolderOpen: Bool { openFolderID != nil }
-    @Published var isSettingsOpen = false
+    var isSettingsOpen = false
     /// Klasör ya da ayarlar paneli açıkken ızgarada gezinme/sürükleme/kaydırma durur
     var isPanelOpen: Bool { isFolderOpen || isSettingsOpen }
     static let utilitiesFolderName = "Diğer"
     static let utilitiesFolderPath = "folder://utilities"
     private static let utilitiesDirectory = "/System/Applications/Utilities/"
-    @Published var searchText = ""
-    @Published var dragOffset: CGFloat = 0
+    var searchText = "" {
+        didSet { searchChanged(from: oldValue) }
+    }
+    var dragOffset: CGFloat = 0
     
     /// Sayfa genişliği (ContentView ekran boyutuna göre günceller)
-    var pageWidth: CGFloat = 1440
+    @ObservationIgnored var pageWidth: CGFloat = 1440
 
     /// Klavye ve sayfa noktaları için standart sayfa geçişi (zıplamasız yay)
     static let pageAnimation = Animation.spring(duration: 0.5, bounce: 0)
     /// Bırakınca devralınan hızın üst sınırı (yükseldikçe sayfa "fırlar")
     private let maxSnapVelocity: Double = 3
 
-    private var scrollMonitor: Any?
-    private var snapWorkItem: DispatchWorkItem?
+    @ObservationIgnored private var scrollMonitor: Any?
+    @ObservationIgnored private var snapWorkItem: DispatchWorkItem?
 
     // Sürükleme durumu
-    private var isDragging = false
-    private var velocity: CGFloat = 0          // nokta/saniye
-    private var lastEventTime: TimeInterval = 0
+    @ObservationIgnored private var isDragging = false
+    @ObservationIgnored private var velocity: CGFloat = 0          // nokta/saniye
+    @ObservationIgnored private var lastEventTime: TimeInterval = 0
 
     // Sayfa değiştirme eşikleri
     private let distanceThreshold: CGFloat = 0.3   // sayfa genişliğinin %30'u kadar sürükleyince
@@ -63,7 +67,7 @@ class LaunchpadViewModel: ObservableObject {
     private let edgeResistance: CGFloat = 0.3      // ilk/son sayfada lastik efekti
     // Kaydırma hassasiyeti ve yerine oturma süresi ayarlardan gelir (SettingsStore)
 
-    private var pageCount: Int { max(1, apps.chunked(into: appsPerPage).count) }
+    private var pageCount: Int { max(1, displayedApps.chunked(into: appsPerPage).count) }
 
     init() {
         self.currentPage = UserDefaults.standard.integer(forKey: "LastLaunchpadPage")
@@ -178,8 +182,8 @@ class LaunchpadViewModel: ObservableObject {
 
     // MARK: - Yeni/silinen uygulamaları otomatik algılama
 
-    private var folderWatchers: [DispatchSourceFileSystemObject] = []
-    private var reloadWorkItem: DispatchWorkItem?
+    @ObservationIgnored private var folderWatchers: [DispatchSourceFileSystemObject] = []
+    @ObservationIgnored private var reloadWorkItem: DispatchWorkItem?
 
     /// Uygulamalar klasörlerini izler; bir uygulama eklenince, silinince
     /// ya da güncellenince listeyi kendiliğinden yeniler.
@@ -294,23 +298,63 @@ class LaunchpadViewModel: ObservableObject {
     // MARK: - Klavye: ok tuşlarıyla gezinme, Return ile açma
 
     /// Klavyeyle seçili uygulama (nil = seçim yok)
-    @Published var selectedPath: String?
+    var selectedPath: String?
 
     /// Sayfa değişince (Cmd+Ok, kaydırma, noktalar) klavye seçimi de yeni sayfada
     /// aynı konuma geçer; o konum boşsa sayfanın son uygulamasına
     private func moveSelectionToCurrentPage() {
+        let items = displayedApps
         guard let path = selectedPath,
-              let index = apps.firstIndex(where: { $0.path == path }),
+              let index = items.firstIndex(where: { $0.path == path }),
               index / appsPerPage != currentPage else { return }
         let slot = index % appsPerPage
-        let newIndex = min(currentPage * appsPerPage + slot, apps.count - 1)
-        selectedPath = apps[newIndex].path
+        let newIndex = min(currentPage * appsPerPage + slot, items.count - 1)
+        selectedPath = items[newIndex].path
     }
 
     func isMatch(_ app: AppItem) -> Bool {
         if searchText.isEmpty { return true }
         if app.isFolder { return (folderApps[app.path] ?? []).contains { $0.name.localizedStandardContains(searchText) } }
         return app.name.localizedStandardContains(searchText)
+    }
+
+    // MARK: - Arama: ızgarada sadece eşleşenler (eski Launchpad'deki gibi)
+
+    /// Izgarada gösterilenler. Arama yokken kullanıcının düzeni; arama varken sadece
+    /// eşleşen uygulamalar (klasörlerin içindekiler dahil, klasörün kendisi değil).
+    /// Adı ya da adındaki bir kelime aramayla başlayanlar öne gelir, gerisi ızgara sırasıyla.
+    var displayedApps: [AppItem] {
+        guard !searchText.isEmpty else { return apps }
+        let candidates = apps.flatMap { $0.isFolder ? (folderApps[$0.path] ?? []) : [$0] }
+        let matches = candidates.filter { $0.name.localizedStandardContains(searchText) }
+        let leading = matches.filter { startsWithSearch($0.name) }
+        let others = matches.filter { !startsWithSearch($0.name) }
+        return leading + others
+    }
+
+    private func startsWithSearch(_ name: String) -> Bool {
+        let options: String.CompareOptions = [.anchored, .caseInsensitive, .diacriticInsensitive]
+        // Tam ad da denenir ki boşluklu aramalar ("visual st") da öne gelsin
+        if name.range(of: searchText, options: options) != nil { return true }
+        return name.split(separator: " ").contains { $0.range(of: searchText, options: options) != nil }
+    }
+
+    /// Aramaya başlamadan önce bulunulan sayfa; arama silinince oraya dönülür
+    @ObservationIgnored private var pageBeforeSearch: Int?
+
+    private func searchChanged(from oldValue: String) {
+        guard searchText != oldValue else { return }
+        if oldValue.isEmpty { pageBeforeSearch = currentPage }
+        dragOffset = 0
+        if searchText.isEmpty {
+            selectedPath = nil
+            currentPage = min(pageBeforeSearch ?? 0, pageCount - 1)
+            pageBeforeSearch = nil
+        } else {
+            // Sonuçlar ilk sayfadan başlar, ilk sonuç seçili gelir (Return ile açılır)
+            currentPage = 0
+            selectedPath = displayedApps.first?.path
+        }
     }
 
     // MARK: - Klasörler
@@ -402,7 +446,7 @@ class LaunchpadViewModel: ObservableObject {
     }
 
     /// Launchpad gizlenince klasör ve titreme modu kapansın (eski Launchpad'deki gibi)
-    private var hideObserver: NSObjectProtocol?
+    @ObservationIgnored private var hideObserver: NSObjectProtocol?
     func setupHideObserver() {
         guard hideObserver == nil else { return }
         hideObserver = NotificationCenter.default.addObserver(
@@ -418,14 +462,16 @@ class LaunchpadViewModel: ObservableObject {
 
     /// dx: sağ/sol (±1), dy: aşağı/yukarı (±1)
     func moveSelection(dx: Int, dy: Int) {
-        guard !apps.isEmpty, !isEditing, !isPanelOpen else { return }
+        // Aramada sadece sonuçlar arasında gezinilir
+        let items = displayedApps
+        guard !items.isEmpty, !isEditing, !isPanelOpen else { return }
         let perPage = appsPerPage
         let columns = settings.columns
 
         // İlk basışta bulunduğun sayfanın ilk uygulamasını seç
         guard let path = selectedPath,
-              let index = apps.firstIndex(where: { $0.path == path }) else {
-            selectedPath = apps[min(currentPage * perPage, apps.count - 1)].path
+              let index = items.firstIndex(where: { $0.path == path }) else {
+            selectedPath = items[min(currentPage * perPage, items.count - 1)].path
             return
         }
 
@@ -436,26 +482,22 @@ class LaunchpadViewModel: ObservableObject {
             // Sayfanın içinde kal; sayfa değiştirmek için sağ/sol ya da Cmd+Ok
             if newRow >= 0, newRow < perPage / columns { newIndex = index + dy * columns }
         }
-        newIndex = min(max(newIndex, 0), apps.count - 1)
-        selectedPath = apps[newIndex].path
+        newIndex = min(max(newIndex, 0), items.count - 1)
+        selectedPath = items[newIndex].path
 
         // Seçim başka sayfaya geçtiyse o sayfayı göster
         let page = newIndex / perPage
         if page != currentPage { goToPage(page) }
     }
 
-    /// Return: seçili uygulamayı aç; arama yapılıyorsa seçili eşleşmiyorsa ilk eşleşeni aç
+    /// Return: seçili uygulamayı aç; aramada seçim yoksa ilk sonucu aç
     func openSelected() {
         guard !isEditing, !isPanelOpen else { return }
-        let selected = apps.first(where: { $0.path == selectedPath })
-        if let selected, isMatch(selected) {
+        let items = displayedApps
+        if let selected = items.first(where: { $0.path == selectedPath }) {
             open(selected)
-        } else if !searchText.isEmpty {
-            // Aramada ilk eşleşen gerçek uygulama (klasörün içindekiler dahil)
-            let candidates = apps.filter { !$0.isFolder } + apps.filter(\.isFolder).flatMap { folderApps[$0.path] ?? [] }
-            if let first = candidates.first(where: { $0.name.localizedStandardContains(searchText) }) {
-                open(first)
-            }
+        } else if !searchText.isEmpty, let first = items.first {
+            open(first)
         }
     }
 
@@ -467,8 +509,8 @@ class LaunchpadViewModel: ObservableObject {
 
     // MARK: - Option tuşu: basılı tutarken titreme modu
 
-    private var optionMonitor: Any?
-    private var optionStartedEditing = false
+    @ObservationIgnored private var optionMonitor: Any?
+    @ObservationIgnored private var optionStartedEditing = false
 
     func setupOptionKeyMonitor() {
         guard optionMonitor == nil else { return }
@@ -496,25 +538,25 @@ class LaunchpadViewModel: ObservableObject {
     private static let foldersKey = "AppFolders"
 
     /// Şu an sürüklenen uygulamanın yolu (nil = sürükleme yok)
-    @Published var draggingPath: String?
+    var draggingPath: String?
     /// Sürüklenen uygulama bırakılırsa içine gireceği simge (uygulama → yeni klasör, klasör → içine)
-    @Published var mergeTargetPath: String?
+    var mergeTargetPath: String?
     /// Klasörden dışarı sürüklerken panel gizlenir; kapatılmaz ki sürükleme hareketi kopmasın
-    @Published var isFolderPanelHidden = false
+    var isFolderPanelHidden = false
     let dragOverlay = DragOverlayState()
-    /// Her simgenin ekrandaki yeri (yayınlanmaz, sadece hedef bulmak için)
-    var iconFrames: [String: CGRect] = [:]
+    /// Her simgenin ekrandaki yeri (izlenmez, sadece hedef bulmak için)
+    @ObservationIgnored var iconFrames: [String: CGRect] = [:]
     /// Açık klasör panelindeki simgelerin ve panelin kendisinin yeri
-    var folderIconFrames: [String: CGRect] = [:]
-    var folderPanelFrame: CGRect = .zero
+    @ObservationIgnored var folderIconFrames: [String: CGRect] = [:]
+    @ObservationIgnored var folderPanelFrame: CGRect = .zero
     /// Yeni oluşturulan klasör açılınca adı düzenlenmeye hazır gelsin
-    var shouldFocusFolderName = false
+    @ObservationIgnored var shouldFocusFolderName = false
 
-    private var grabOffset: CGSize = .zero
+    @ObservationIgnored private var grabOffset: CGSize = .zero
     /// Sürükleme bir klasörün içinden başladıysa o klasör
-    private var dragSourceFolderID: String?
-    private var edgeWorkItem: DispatchWorkItem?
-    private var edgeDirection = 0
+    @ObservationIgnored private var dragSourceFolderID: String?
+    @ObservationIgnored private var edgeWorkItem: DispatchWorkItem?
+    @ObservationIgnored private var edgeDirection = 0
     private let edgeZone: CGFloat = 60              // ekran kenarına bu kadar yaklaşınca
     private let edgeDelay: TimeInterval = 0.6       // bu kadar bekleyince sayfa değişir
     private let reorderAnimation = Animation.spring(duration: 0.3, bounce: 0)
@@ -524,17 +566,17 @@ class LaunchpadViewModel: ObservableObject {
         let path: String
         let merge: Bool
     }
-    private var hoverTarget: HoverTarget?
-    private var hoverWorkItem: DispatchWorkItem?
+    @ObservationIgnored private var hoverTarget: HoverTarget?
+    @ObservationIgnored private var hoverWorkItem: DispatchWorkItem?
     private let reorderDelay: TimeInterval = 0.2    // simgenin kenarında bu kadar bekleyince yer değişir
     private let mergeDelay: TimeInterval = 0.3      // ortasında bu kadar bekleyince klasörleme vurgusu çıkar
 
     /// Sürükleme başladıktan sonra fareyi pencereden dinler. Simge başka sayfaya ya da
     /// klasörden ızgaraya geçince görünümü yeniden oluşur ve SwiftUI'nin sürükleme
     /// hareketi kopar; bu sayede sürükleme yine de devam eder ve bırakma algılanır.
-    private var dragMouseMonitor: Any?
+    @ObservationIgnored private var dragMouseMonitor: Any?
     /// Pencere koordinatlarından "launchpad" koordinat alanına geçiş farkı
-    private var windowToLaunchpad: CGSize = .zero
+    @ObservationIgnored private var windowToLaunchpad: CGSize = .zero
 
     func dragChanged(_ app: AppItem, start: CGPoint, location: CGPoint) {
         guard searchText.isEmpty, !isPanelOpen, draggingPath == nil,

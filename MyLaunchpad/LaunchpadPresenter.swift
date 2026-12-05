@@ -8,15 +8,16 @@
 
 import SwiftUI
 import AppKit
-import Combine
+import Observation
 
-final class LaunchpadPresenter: ObservableObject {
+@Observable
+final class LaunchpadPresenter {
     static let shared = LaunchpadPresenter()
 
     /// 0 = gizli, 1 = tamamen açık. Pencere saydamlığı ve simge ölçeği buna bağlı.
-    @Published private(set) var progress: CGFloat = 0
+    private(set) var progress: CGFloat = 0
 
-    weak var window: NSWindow?
+    @ObservationIgnored weak var window: NSWindow?
 
     /// Kapalıyken simgeler bu kadar büyük başlar (eski Launchpad'deki yaklaşma efekti)
     static let hiddenScaleBoost: CGFloat = 0.08
@@ -29,10 +30,11 @@ final class LaunchpadPresenter: ObservableObject {
     private let flickVelocity: Float = 1.0    // ya da bu hızda hızlı bir hareketse
     private var animationDuration: TimeInterval { SettingsStore.shared.openCloseDuration }
 
-    private var isShown = false
-    private var gestureActive = false
-    private var gestureOpensLaunchpad = true
-    private var animationGeneration = 0
+    // İç durum; hiçbir görünüm okumuyor, izlenmesine gerek yok
+    @ObservationIgnored private var isShown = false
+    @ObservationIgnored private var gestureActive = false
+    @ObservationIgnored private var gestureOpensLaunchpad = true
+    @ObservationIgnored private var animationGeneration = 0
 
     private init() {}
 
@@ -161,12 +163,15 @@ final class LaunchpadPresenter: ObservableObject {
 }
 
 /// Ekranın tamamını saran kök görünüm: animasyon sırasında sadece ölçeği değiştirir.
-/// ContentView'un dışarıdan aldığı bir değer olmadığı için SwiftUI onu baştan çizmez.
+/// ContentView'a hep aynı view model gittiği için SwiftUI onu baştan çizmez.
 struct LaunchpadRoot: View {
-    @ObservedObject var presenter: LaunchpadPresenter
+    let presenter: LaunchpadPresenter
+    /// View model burada tutuluyor: LaunchpadRoot bir kez oluşturulur, ama ContentView()
+    /// her ilerleme karesinde yeniden kurulur ve @State'in başlangıç değeri her seferinde hesaplanırdı
+    @State private var vm = LaunchpadViewModel()
 
     var body: some View {
-        ContentView()
+        ContentView(vm: vm)
             .scaleEffect(1 + (1 - presenter.progress) * LaunchpadPresenter.hiddenScaleBoost)
     }
 }

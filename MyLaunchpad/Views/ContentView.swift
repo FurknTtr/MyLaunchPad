@@ -8,8 +8,8 @@
 import SwiftUI
 
 struct ContentView: View {
-    @StateObject private var vm = LaunchpadViewModel()
-    @ObservedObject private var settings = SettingsStore.shared
+    @Bindable var vm: LaunchpadViewModel
+    private let settings = SettingsStore.shared
     
     var body: some View {
         ZStack {
@@ -38,7 +38,8 @@ struct ContentView: View {
             .padding(32)
             
             GeometryReader { geo in
-                let pages = vm.apps.chunked(into: settings.appsPerPage)
+                // Aramada sadece eşleşenler, öne gelenler ilk sırada
+                let pages = vm.displayedApps.chunked(into: settings.appsPerPage)
                 let safePage = min(max(0, vm.currentPage), max(0, pages.count - 1))
                 let columns = Array(repeating: GridItem(.flexible(), spacing: 20), count: settings.columns)
                 // Satır aralığı ekran yüksekliğine göre: satır sayısı ya da simge boyutu artınca ekrana sığsın
@@ -67,7 +68,7 @@ struct ContentView: View {
             VStack {
                 HStack { Image(systemName: "magnifyingglass"); TextField("Ara", text: $vm.searchText).textFieldStyle(.plain) }.padding(10).background(Color.black.opacity(0.2)).cornerRadius(12).frame(width: 320).padding(.top, 40)
                 Spacer()
-                let pageCount = max(1, vm.apps.chunked(into: settings.appsPerPage).count)
+                let pageCount = max(1, vm.displayedApps.chunked(into: settings.appsPerPage).count)
                 HStack { ForEach(0..<pageCount, id: \.self) { i in Circle().fill(vm.currentPage == i ? .white : .white.opacity(0.3)).frame(width: 8, height: 8).onTapGesture { vm.goToPage(i) } } }.padding(.bottom, 40)
             }
             
@@ -140,8 +141,8 @@ struct ContentView: View {
 
 /// Sürüklenen simgenin imleci takip eden kopyası
 struct DraggedIconOverlay: View {
-    @ObservedObject var vm: LaunchpadViewModel
-    @ObservedObject var overlay: DragOverlayState
+    let vm: LaunchpadViewModel
+    let overlay: DragOverlayState
 
     var body: some View {
         if let path = vm.draggingPath, let app = vm.item(at: path) {
@@ -172,7 +173,7 @@ struct DraggedIconOverlay: View {
 
 /// Bir klasör açılınca ortada beliren panel
 struct FolderPanelView: View {
-    @ObservedObject var vm: LaunchpadViewModel
+    let vm: LaunchpadViewModel
     @FocusState private var isNameFocused: Bool
     private let columns = Array(repeating: GridItem(.fixed(110), spacing: 20), count: 6)
 

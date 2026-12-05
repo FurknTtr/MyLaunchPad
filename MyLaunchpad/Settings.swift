@@ -7,10 +7,11 @@
 
 import SwiftUI
 import AppKit
-import Combine
+import Observation
 import ServiceManagement
 
-final class SettingsStore: ObservableObject {
+@Observable
+final class SettingsStore {
     static let shared = SettingsStore()
 
     enum Default {
@@ -23,16 +24,16 @@ final class SettingsStore: ObservableObject {
         static let thumbMinShare: Double = GestureMonitor.defaultThumbMinShare
     }
 
-    private let defaults = UserDefaults.standard
+    @ObservationIgnored private let defaults = UserDefaults.standard
 
-    @Published var columns: Int { didSet { defaults.set(columns, forKey: "settings.columns") } }
-    @Published var rows: Int { didSet { defaults.set(rows, forKey: "settings.rows") } }
-    @Published var iconSize: Double { didSet { defaults.set(iconSize, forKey: "settings.iconSize") } }
-    @Published var openCloseDuration: Double { didSet { defaults.set(openCloseDuration, forKey: "settings.openCloseDuration") } }
-    @Published var snapDuration: Double { didSet { defaults.set(snapDuration, forKey: "settings.snapDuration") } }
-    @Published var scrollSensitivity: Double { didSet { defaults.set(scrollSensitivity, forKey: "settings.scrollSensitivity") } }
+    var columns: Int { didSet { defaults.set(columns, forKey: "settings.columns") } }
+    var rows: Int { didSet { defaults.set(rows, forKey: "settings.rows") } }
+    var iconSize: Double { didSet { defaults.set(iconSize, forKey: "settings.iconSize") } }
+    var openCloseDuration: Double { didSet { defaults.set(openCloseDuration, forKey: "settings.openCloseDuration") } }
+    var snapDuration: Double { didSet { defaults.set(snapDuration, forKey: "settings.snapDuration") } }
+    var scrollSensitivity: Double { didSet { defaults.set(scrollSensitivity, forKey: "settings.scrollSensitivity") } }
     /// GestureMonitor bu değeri UserDefaults'tan doğrudan okur
-    @Published var thumbMinShare: Double { didSet { defaults.set(thumbMinShare, forKey: GestureMonitor.thumbMinShareKey) } }
+    var thumbMinShare: Double { didSet { defaults.set(thumbMinShare, forKey: GestureMonitor.thumbMinShareKey) } }
 
     var appsPerPage: Int { columns * rows }
 
@@ -78,8 +79,8 @@ final class SettingsStore: ObservableObject {
 
 /// Launchpad'in içinde açılan ayarlar paneli (Cmd+, ya da sağ alttaki dişli)
 struct SettingsPanelView: View {
-    @ObservedObject var vm: LaunchpadViewModel
-    @ObservedObject var settings = SettingsStore.shared
+    let vm: LaunchpadViewModel
+    @Bindable var settings = SettingsStore.shared
     @State private var launchAtLogin = SettingsStore.shared.launchAtLoginEnabled
     @State private var loginMessage: String?
 
